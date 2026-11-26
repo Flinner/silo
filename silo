@@ -125,6 +125,20 @@ PRICES = {"default_claude_max_20x": ("Max 20x", 200), "default_claude_max_5x": (
           "enterprise": ("Enterprise", None), "free": ("Free", 0)}
 
 
+def _clock(ts):
+    """a time of day, with the date when it isn't today."""
+    t = time.localtime(ts)
+    return time.strftime("%H:%M" if t[:3] == time.localtime()[:3] else "%b %-d %H:%M", t)
+
+
+def _ago(ts):
+    """'3m ago' style; empty for no or future times."""
+    s = time.time() - ts
+    if not ts or s < 0:
+        return ""
+    return "just now" if s < 60 else f"{int(s // 60)}m ago" if s < 3600 else f"{int(s // 3600)}h ago" if s < 86400 else f"{int(s // 86400)}d ago"
+
+
 def _date(ts):
     return time.strftime("%b %-d %Y", time.localtime(ts))
 
@@ -1664,6 +1678,9 @@ class ops:
 # the sandbox never sees, so an agent cannot attach to another session.
 SESSIONS = RUNTIME / "silo" / "sessions"
 DETACH = b"\x1d"          # ctrl-]
+# input that doesn't mean someone is at that terminal: its answers to the program's queries (cursor position,
+# device attributes, modes, colours, ...), losing focus, and the mouse just passing over it
+PASSIVE_INPUT = re.compile(rb"\x1b\[[?>]?[\d;]*\$?[Rcnyt]|\x1b\[\?[\d;]*u|\x1b\[O|\x1b\[<35;\d+;\d+M|\x1b[]P_^].*?(?:\x07|\x1b\\)", re.S)
 
 
 class Session:
@@ -1682,12 +1699,60 @@ class Session:
     def alive(self):
         return alive(self.sock)
 
-    def label(self):
+    def label(self, brief=False):
+        """brief leaves out profile and login (a menu already scoped to them) and adds where it runs and what
+        the agent inside reports about itself."""
         m = self.meta
         what = Path(m["shell"]).name if m.get("shell") else m.get("tool", "?")
         n = int(m.get("attached") or 0)
         state = f"attached ×{n}" if n > 1 else "attached" if n else "detached"
-        return f"#{self.id} {what} · {m.get('profile')} · {m.get('login')} · since {time.strftime('%H:%M', time.localtime(m.get('started', 0)))} · {state}"
+        since = f"since {_clock(m.get('started', 0))}"
+        if not brief:
+            return f"#{self.id} {what} · {m.get('profile')} · {m.get('login')} · {since} · {state}"
+        info = self.agent()
+        cwd = str(info.get("cwd") or m.get("cwd", "?")).replace(str(HOME), "~", 1)
+        parts = [f"#{self.id} {what}", cwd]
+        if info.get("name"):
+            parts.append(f"“{info['name']}”")
+        if info.get("status"):
+            ago = _ago(info.get("statusUpdatedAt", 0) / 1000)
+            parts.append(f"{info['status']} {ago}" if ago else info["status"])
+        return " · ".join(parts + [state, since])
+
+    def agent(self):
+        """the status file the agent in this session keeps (Claude: ~/.claude/sessions/<pid>.json), matched by
+        process start time, which the sandbox's pid namespace doesn't change; {} when there is none."""
+        pid = self.meta.get("pid")
+        if not pid:
+            return {}
+        stats = {}
+        for d in Path("/proc").glob("[0-9]*"):
+            try:
+                f = (d / "stat").read_text().rsplit(")", 1)[1].split()
+                stats[int(d.name)] = (int(f[1]), f[19])
+            except (OSError, IndexError, ValueError):
+                pass
+        tree, todo = set(), [pid]
+        while todo:
+            p = todo.pop()
+            if p not in tree:
+                tree.add(p)
+                todo += [c for c, (pp, _) in stats.items() if pp == p]
+        starts = {stats[p][1] for p in tree if p in stats}
+        best = {}
+        for f in (HOME / ".claude/sessions").glob("*.json"):
+            try:
+                info = json.loads(f.read_text())
+            except (OSError, ValueError):
+                continue
+            if info.get("procStart") in starts and info.get("updatedAt", 0) >= best.get("updatedAt", 0):
+                best = info
+        return best
+
+    def close(self):
+        """end the session: the program and everything it started; the holder then exits on its own."""
+        if pid := self.meta.get("pid"):
+            ops.kill_tree([pid])
 
     @staticmethod
     def all():
@@ -1740,23 +1805,27 @@ class Session:
         srv.listen()
         self.update(pid=pid)
         screen = bytearray()
-        clients = {}          # every attached terminal: socket -> [unread bytes, (rows, cols) or None]
+        clients = {}          # every attached terminal, the one used last at the end: socket -> [unread bytes, (rows, cols) or None]
+
+        def active():
+            """the terminal used last; a connection that sent no size is none yet, or just an alive() probe."""
+            return next((c for c in reversed(clients) if clients[c][1]), None)
 
         def fit(nudge=False):
-            """the session takes the smallest attached terminal's size, so it fits in all of them."""
-            sizes = [c[1] for c in clients.values() if c[1]]
-            if not sizes:
+            """the session takes the size of the terminal used last, like tmux's `window-size latest`."""
+            if (conn := active()) is None:
                 return
-            rows, cols = min(r for r, _ in sizes), min(c for _, c in sizes)
+            rows, cols = clients[conn][1]
             if nudge and rows > 1:                         # a nudge makes full-screen programs redraw
                 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows - 1, cols, 0, 0))
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
         def drop(conn):
+            was_active = conn is active()
             clients.pop(conn, None)
             conn.close()
             self.update(attached=len(clients))
-            fit()
+            fit(nudge=was_active)
         while True:
             ready = select.select([fd, srv, *clients], [], [], 1.0)[0]
             if fd in ready:
@@ -1793,6 +1862,9 @@ class Session:
                     kind, size = state[0][:1], int.from_bytes(state[0][1:5], "big")
                     payload, state[0] = state[0][5:5 + size], state[0][5 + size:]
                     if kind == b"i":
+                        if conn is not active() and PASSIVE_INPUT.sub(b"", payload):
+                            clients[conn] = clients.pop(conn)
+                            fit(nudge=True)
                         os.write(fd, payload)
                     elif kind in (b"w", b"a"):
                         state[1] = struct.unpack("HH", payload)
@@ -2830,6 +2902,7 @@ class TerminalUI:
                 return None
             if isinstance(key, str) and key in actions:
                 self.message = ""
+                self.menu_selected = selected
                 return key
             if key in (curses.KEY_DOWN, "j") and items:
                 selected = (selected + 1) % len(items)
@@ -3847,10 +3920,26 @@ class TerminalUI:
         running = self.held_sessions(h, selection.profile, selection.login, shell)
         chosen = None
         if running:
-            items = [f"Attach {x.label()}" for x in running] + ["Start a new session"]
-            index = self.menu("Resume or start", items, "Several terminals may attach to one session · ctrl-] detaches")
-            if index is None:
-                return
+            initial = 0
+            while True:
+                items = [f"Attach {x.label(brief=True)}" for x in running] + ["Start a new session"]
+                index = self.menu("Resume or start", items, "Several terminals may attach to one session · ctrl-] detaches",
+                                  {"c": "close session"}, initial)
+                if index is None:
+                    return
+                if index != "c":
+                    break
+                initial = self.menu_selected
+                if initial < len(running) and self.confirm(f"Close session #{running[initial].id}?",
+                                                           "Ends the program in it, for every attached terminal"):
+                    running[initial].close()
+                    self.message = f"Closed session #{running[initial].id}"
+                    self._held_at = 0
+                    time.sleep(0.3)
+                    running = self.held_sessions(h, selection.profile, selection.login, shell)
+                    if not running:
+                        return
+                    initial = min(initial, len(running))
             chosen = running[index] if index < len(running) else None
 
         def go():

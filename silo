@@ -1709,15 +1709,19 @@ class Session:
         since = f"since {_clock(m.get('started', 0))}"
         if not brief:
             return f"#{self.id} {what} · {m.get('profile')} · {m.get('login')} · {since} · {state}"
-        info = self.agent()
+        return " · ".join(t for t, _ in self.columns() if t)
+
+    def columns(self):
+        """[(text, style)] for a table row: id, folder, the agent's name and status (what it reports about
+        itself), how long since that changed, attached, start time.  Styles: id dir name busy idle dim on off."""
+        m, info = self.meta, self.agent()
+        n = int(m.get("attached") or 0)
         cwd = str(info.get("cwd") or m.get("cwd", "?")).replace(str(HOME), "~", 1)
-        parts = [f"#{self.id} {what}", cwd]
-        if info.get("name"):
-            parts.append(f"“{info['name']}”")
-        if info.get("status"):
-            ago = _ago(info.get("statusUpdatedAt", 0) / 1000)
-            parts.append(f"{info['status']} {ago}" if ago else info["status"])
-        return " · ".join(parts + [state, since])
+        status = info.get("status", "")
+        return [(f"#{self.id}", "id"), (cwd, "dir"), (info.get("name", ""), "name"),
+                (status, "busy" if status == "busy" else "idle"), (_ago(info.get("statusUpdatedAt", 0) / 1000), "dim"),
+                (f"attached ×{n}" if n > 1 else "attached" if n else "detached", "on" if n else "off"),
+                (_clock(m.get("started", 0)), "dim")]
 
     def agent(self):
         """the status file the agent in this session keeps (Claude: ~/.claude/sessions/<pid>.json), matched by
@@ -2891,8 +2895,15 @@ class TerminalUI:
             if not items:
                 self.put(4, "Nothing here yet. Press n to create one.", curses.A_DIM)
             for row, index in enumerate(range(start, min(start + visible, len(items))), 4):
-                self.put(row, ("› " if index == selected else "  ") + items[index],
-                         curses.A_BOLD | self.color(1) if index == selected else 0)
+                item, mark = items[index], "› " if index == selected else "  "
+                if isinstance(item, str):
+                    self.put(row, mark + item, curses.A_BOLD | self.color(1) if index == selected else 0)
+                    continue
+                x = 2       # a row of (text, attr) cells; the selected one is reversed so the colours stay
+                for text, attr in [(mark, curses.A_BOLD | self.color(1)), *item]:
+                    if x < width - 2:
+                        self.at(row, x, text, width - 2 - x, attr | (curses.A_REVERSE if index == selected and text is not mark else 0))
+                    x += len(text)
             self.put(height - 3, self.message, self.color(3))
             self.put(height - 2, "  ".join(["↑↓ select  ⏎ open", *(f"{key} {label}" for key, label in actions.items()), "esc back"]),
                      curses.A_DIM)
@@ -3922,7 +3933,14 @@ class TerminalUI:
         if running:
             initial = 0
             while True:
-                items = [f"Attach {x.label(brief=True)}" for x in running] + ["Start a new session"]
+                rows = [x.columns() for x in running]
+                widths = [max(len(r[i][0]) for r in rows) for i in range(len(rows[0]))]
+                widths[1], widths[2] = min(widths[1], 40), min(widths[2], 24)
+                styles = {"id": curses.A_BOLD, "dir": self.color(1), "name": curses.A_BOLD, "busy": self.color(3),
+                          "idle": self.color(2), "dim": curses.A_DIM, "on": self.color(2), "off": curses.A_DIM}
+                clip = lambda t, w, k: t if len(t) <= w else "…" + t[1 - w:] if k == "dir" else t[:w - 1] + "…"
+                items = [[(clip(t, w, k).ljust(w) + "  ", styles[k]) for (t, k), w in zip(r, widths)] for r in rows]
+                items.append("Start a new session")
                 index = self.menu("Resume or start", items, "Several terminals may attach to one session · ctrl-] detaches",
                                   {"c": "close session"}, initial)
                 if index is None:

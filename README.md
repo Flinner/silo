@@ -282,7 +282,7 @@ $ silo config --edit              # or open the JSON in $EDITOR
 | `ssh_keys` | `[]` | Keys in `~/.ssh` loaded into the profile's private ssh-agent; empty = no ssh |
 | `ssh_config` | `false` | Let brokered ssh use your `~/.ssh/config` (identity lines stripped) |
 | `ssh_hosts` | `[]` | Allowed ssh destinations, globs ok; empty = any host |
-| `ask` | `true` | Ask with a `yad` popup instead of refusing an ssh host or brokered subcommand outside the allowlist |
+| `ask` | `true` | Ask (tuios popup, else `yad`) instead of refusing an ssh host, brokered subcommand or requested path outside the allowlist |
 | `clipboard` | `true` | Let the agent read **images** from the host clipboard (pasting screenshots); never text |
 | `nice` | `10` | CPU niceness, 0 (normal) to 19 (lowest) |
 | `ionice` | `idle` | IO priority: `idle` \| `low` \| `normal` |
@@ -338,15 +338,41 @@ prefix (`gh pr create` matches `pr`; `gh auth token` and `gh api` match
 nothing by default) **and** the working directory is inside the sandbox's
 writable paths. The token in `~/.config/gh` is hidden from the sandbox.
 
-### Approval popups
+### Approvals, runtime grants and tuios
 
-With `ask` on (and `yad` installed), a host outside `ssh_hosts` or a
-subcommand outside `brokered` is not refused outright: the broker shows a
-popup with the profile, the full command and its directory, offering **Deny**,
-**Allow once**, or **Always allow** the host or the two-word subcommand (`gh pr
-merge`), which is saved to the profile's settings. One popup at a time; no
-answer in 120 s denies. Blocked ssh options and working directories outside the
-writable paths are refused without asking.
+With `ask` on, a host outside `ssh_hosts`, a subcommand outside `brokered`, or
+a path the agent asks for is not refused outright: silo asks **where the
+sandbox was started**:
+
+1. **tuios**: started from a [tuios](https://github.com/Gaurav-Gosain/tuios)
+   pane, the question opens as a `tuios popup` in that session, so it works
+   over ssh too (the popup runs `silo _prompt`; silo draws it, tuios hosts it).
+   Keys reach it in typing mode; in window mode press `i` first.
+2. **Desktop**: started with a display (a desktop terminal, or `ssh -X`), a
+   `yad` popup on that display.
+3. **Nowhere**: plain ssh or a tty: refused, with the command that allows it
+   for good (`silo config --profile NAME ssh_hosts --add HOST`, ...).
+
+Answers: **Deny**, **Allow once**, **This session** (until the broker
+restarts) or **Always** (saved to the profile's settings). One question at a
+time; no answer in 120 s denies. Every answer is logged to the run's
+`broker.log`. Blocked ssh options, working directories outside the writable
+paths and credential paths are refused without asking.
+
+**Paths at runtime.** Inside the sandbox, `silo-request [--rw] PATH [REASON]`
+asks for a host path; Claude also gets it as the `request_access` tool of a
+`silo` MCP server. On yes the path is mounted into the *running* sandbox, at
+the same place, read-only unless `--rw` (Linux ≥ 5.2; the agent cannot unmount
+it). `~/.ssh`, logins, `hidden` paths, silo's own state, and anything
+containing them are never granted.
+
+**Notifications.** Claude's `Notification` and `Stop` hooks call
+`silo-notify`: in tuios the pane's agent state turns *blocked* or *done* (and
+rings the bell); on a desktop, a notification when the agent waits for you.
+
+**tuios windows.** `silo tuios [PROFILE]` opens the agent in a new tuios
+window. The sandbox never sees `TUIOS_*` variables or the tuios socket (that
+socket controls every pane), so the agent cannot answer its own popups.
 
 ### Clipboard images
 

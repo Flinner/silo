@@ -4,7 +4,7 @@
 https://github.com/flinner/silo  -  MIT License
 """
 import argparse, copy, curses, functools, tempfile, sqlite3, contextlib, math, html, shlex
-import base64, fnmatch, urllib.request, urllib.error, json, os, re, select, shutil, signal, socket, subprocess, sys, threading, time
+import base64, fnmatch, struct, urllib.request, urllib.error, json, os, re, select, shutil, signal, socket, subprocess, sys, threading, time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import quote
@@ -243,6 +243,9 @@ class Harness:
         if cred.is_file() and not cred.is_symlink():
             shutil.copy2(cred, ld / self.cred)
 
+    def silo_args(self, args):
+        return []
+
     def sandbox_args(self, profile_dir):
         return []
 
@@ -335,6 +338,19 @@ class Claude(Harness):
     def after_login(self, profile_dir, ld):
         if account := json_file(profile_dir / ".claude.json").get("oauthAccount"):
             write_json(ld / ".claude.json", {"oauthAccount": account})
+
+    def silo_args(self, args):
+        """silo's MCP tool (request_access) and hooks that tell silo when the agent waits or is done;
+        not for subcommands (claude mcp ..., claude auth ...), which take other options."""
+        if args and not args[0].startswith("-"):
+            return []
+        hooks = {e: [{"hooks": [{"type": "command", "command": f"{SILO_BIN}/silo-notify {what}"}]}]
+                 for e, what in (("Notification", "waiting"), ("Stop", "done"))}
+        if IN_TUIOS:                     # tuios's own claude-code integration, relayed to the host's tuios
+            hooks = {e: [{"hooks": [{"type": "command", "command": f"{SILO_BIN}/silo-notify tuios", "timeout": 5}]}]
+                     for e in TUIOS_HOOKS}
+        return ["--mcp-config", json.dumps({"mcpServers": {"silo": {"command": str(SILO_BIN / "silo-mcp")}}}),
+                "--settings", json.dumps({"hooks": hooks})]
 
     def sandbox_args(self, profile_dir):
         """shared session registry + messaging sockets: sessions across profiles see each other."""
@@ -525,7 +541,7 @@ SETTINGS = {
     "ssh_keys": Setting([], "SSH keys the broker loads, by name in ~/.ssh (the key files never enter the sandbox)"),
     "ssh_config": Setting(False, "Let the SSH broker use your host aliases and connection settings"),
     "ssh_hosts": Setting([], "Allowed SSH destinations (globs accepted; empty allows any host)"),
-    "ask": Setting(True, "Ask with a desktop popup (yad) before refusing an SSH host or command not on the allowlist"),
+    "ask": Setting(True, "Ask (tuios popup, else yad) before refusing an SSH host, command or path not on the allowlist"),
     "clipboard": Setting(True, "Let the agent read images from the host clipboard (pasting screenshots; never text)"),
     "writable": Setting([], "Additional paths the agent may change"),
     "check_updates": Setting("ask", "ask: show an update hint; always: install; never: stay offline",
@@ -942,7 +958,8 @@ try:
     s.connect({sock!r})
 except OSError as e:
     sys.exit(f"{cmd} (sandbox): broker unavailable: {{e}}")
-req = {{"cmd": {cmd!r}, "argv": sys.argv[1:], "term": os.environ.get("TERM", ""), "cwd": os.getcwd()}}
+req = {{"cmd": {cmd!r}, "argv": sys.argv[1:], "term": os.environ.get("TERM", ""), "cwd": os.getcwd(),
+       "origin": {origin!r}}}
 if {cmd!r} == "notify-email":
     req["env"] = {{k: os.environ[k] for k in ("CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID") if k in os.environ}}
 socket.send_fds(s, [json.dumps(req).encode()], [0, 1, 2])
@@ -953,12 +970,152 @@ sys.exit(json.loads(data or b'{{"rc": 255}}')["rc"])
 """
 
 
+def gui_env():
+    """the desktop's WAYLAND_DISPLAY/DISPLAY when the broker was started without them (tty, ssh, service)."""
+    e = {}
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        socks = sorted(Path(f"/run/user/{os.getuid()}").glob("wayland-[0-9]*"))
+        if socks := [p for p in socks if not p.name.endswith(".lock")]:
+            e["WAYLAND_DISPLAY"] = socks[0].name
+    if not os.environ.get("DISPLAY") and (xs := sorted(Path("/tmp/.X11-unix").glob("X[0-9]*"))):
+        e["DISPLAY"] = ":" + xs[0].name[1:]
+    return e
+
+
 class Ask(str):
-    """a refusal the user may override from a popup; GRANT is (setting, entry) for "always"."""
+    """a refusal the user may override when asked; PROMPT is plain text, GRANT is (setting, entry):
+    ssh_hosts/readable/writable take a string, brokered a (cmd, subcommand) pair."""
     def __new__(cls, why, prompt, grant):
         self = super().__new__(cls, why)
         self.prompt, self.grant = prompt, grant
         return self
+
+
+ANSWERS = ("deny", "once", "session", "always")
+PROMPT_EXIT = {a: 10 + i for i, a in enumerate(ANSWERS)}    # how `silo _prompt` reports the answer
+SILO_BIN = RUNTIME / "silo-bin"          # inside the sandbox (RUNTIME is a tmpfs there): silo's own commands
+SILO_CMDS = ("silo-request", "silo-notify")
+
+
+def origin_record(rt):
+    """where this sandbox was started from, so the broker asks (and notifies) there: the tuios pane,
+    the desktop of that login (also ssh -X), or nowhere.  Saved host-side; the shim only names it."""
+    e = os.environ
+    oid = os.urandom(6).hex()
+    o = {"id": oid, "ssh": bool(e.get("SSH_CONNECTION")),
+         "display": {k: e[k] for k in ("WAYLAND_DISPLAY", "DISPLAY") if e.get(k)}}
+    if e.get("TUIOS_SOCKET") or e.get("TUIOS_PANE_ID"):
+        o["tuios"] = {k: e.get(v, "") for k, v in (("session", "TUIOS_SESSION"), ("pane", "TUIOS_PANE_ID"),
+                                                   ("token", "TUIOS_PANE_TOKEN"), ("tty", "TUIOS_PANE_TTY"),
+                                                   ("socket", "TUIOS_SOCKET"))}   # host-side only: the token is the pane's
+    d = rt / "origins"
+    d.mkdir(mode=0o700, exist_ok=True)
+    for f in d.glob("*.json"):                      # sessions run for weeks; keep two months
+        with contextlib.suppress(OSError):
+            if time.time() - f.stat().st_mtime > 60 * 86400:
+                f.unlink()
+    write_json(d / f"{oid}.json", o)
+    return oid
+
+
+def forbidden_paths(cfg):
+    """never granted at runtime: logins, keys, silo's own state, and everything `hidden`."""
+    return [Path(p) for p in (*(x for h in HARNESSES.values() for x in h.secrets),
+                              *(Path(p).expanduser() for p in cfg["hidden"]), HOME / ".ssh", ROOT, RUNTIME)]
+
+
+# runs in a fresh single-threaded python: setns into a user namespace needs that
+INJECT = r"""
+import ctypes, fcntl, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+def sc(*a):
+    r = libc.syscall(*a)
+    if r < 0:
+        e = ctypes.get_errno(); raise OSError(e, os.strerror(e))
+    return r
+pid, src, dst, mode = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+isdir = os.path.isdir(src)                             # decided on the host: the sandbox can't see src
+mns = os.open(f"/proc/{pid}/ns/mnt", os.O_RDONLY)
+if os.fstat(mns).st_ino == os.stat("/proc/self/ns/mnt").st_ino:
+    sys.exit("not a sandbox")
+os.setns(fcntl.ioctl(mns, 0xb701), os.CLONE_NEWUSER)   # NS_GET_USERNS: the user ns owning its mounts
+if mode == "umount":
+    os.setns(mns, os.CLONE_NEWNS); os.chdir("/"); sc(166, dst.encode(), 2); sys.exit()   # umount2 MNT_DETACH
+os.unshare(os.CLONE_NEWNS)                             # a copy of the host's view, owned by that user ns
+fd = sc(428, -100, src.encode(), 1 | 0x8000)           # open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)
+if mode == "ro":
+    class A(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_uint64) for n in ("set", "clr", "prop", "userns")]
+    a = A(1, 0, 0, 0)                                  # MOUNT_ATTR_RDONLY
+    sc(442, fd, b"", 0x1000 | 0x8000, ctypes.byref(a), ctypes.sizeof(a))
+os.setns(mns, os.CLONE_NEWNS)
+os.chdir("/")
+if isdir:
+    os.makedirs(dst, exist_ok=True)
+elif not os.path.exists(dst):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    open(dst, "a").close()
+sc(429, fd, b"", -100, dst.encode(), 4)                # move_mount(MOVE_MOUNT_F_EMPTY_PATH)
+"""
+
+# the agent's side of runtime requests: silo-request (a shim) and this MCP server, on the one broker socket
+MCP = r'''#!/usr/bin/python3 -I
+import json, os, socket, sys
+SOCK, ORIGIN = @SOCK@, @ORIGIN@
+TOOL = {"name": "request_access",
+        "description": "Ask the user, through silo (the sandbox you run in), for access to a host path you cannot "
+                       "see or cannot write. Use it instead of giving up or asking the user to copy files: "
+                       "the user approves or denies and the path appears in place, without a restart. "
+                       "Paths holding credentials (~/.ssh, logins, keyrings) are never granted.",
+        "inputSchema": {"type": "object", "required": ["path", "reason"], "properties": {
+            "path": {"type": "string", "description": "absolute host path (~ allowed)"},
+            "write": {"type": "boolean", "description": "read-write instead of read-only"},
+            "reason": {"type": "string", "description": "one sentence the user sees"}}}}
+
+
+def request(args):
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(SOCK)
+    r, w = os.pipe()
+    argv = (["--rw"] if args.get("write") else []) + [str(args.get("path", "")), str(args.get("reason", ""))]
+    req = {"cmd": "silo-request", "argv": argv, "term": "dumb", "cwd": os.getcwd(), "origin": ORIGIN}
+    null = os.open(os.devnull, os.O_RDONLY)
+    socket.send_fds(s, [json.dumps(req).encode()], [null, w, w])
+    os.close(w)
+    os.close(null)
+    data = b""
+    while chunk := s.recv(4096):
+        data += chunk
+    text = os.read(r, 65536).decode(errors="replace").strip()
+    return json.loads(data or b'{"rc": 255}')["rc"], text
+
+
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    if not isinstance(m, dict) or "id" not in m:
+        continue
+    method, res = m.get("method"), None
+    if method == "initialize":
+        res = {"protocolVersion": (m.get("params") or {}).get("protocolVersion", "2025-06-18"),
+               "capabilities": {"tools": {}}, "serverInfo": {"name": "silo", "version": "1"}}
+    elif method == "tools/list":
+        res = {"tools": [TOOL]}
+    elif method == "tools/call":
+        try:
+            rc, text = request((m.get("params") or {}).get("arguments") or {})
+        except OSError as e:
+            rc, text = 1, f"silo broker unavailable: {e}"
+        res = {"content": [{"type": "text", "text": text or ("granted" if rc == 0 else "denied")}], "isError": rc != 0}
+    elif method == "ping":
+        res = {}
+    msg = {"jsonrpc": "2.0", "id": m["id"]}
+    msg.update({"result": res} if res is not None else {"error": {"code": -32601, "message": "unknown method"}})
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+'''
 
 
 CLIP_CMDS = ("wl-paste", "xclip")
@@ -1028,8 +1185,8 @@ def ssh_vet(argv, cfg):
     host = re.sub(r":\d+$", "", host).strip("[]")
     allowed = cfg["ssh_hosts"]
     if allowed and not any(fnmatch.fnmatch(host, pat) for pat in allowed):
-        return Ask(f"host '{host}' is not in the allowed list ({', '.join(allowed)}); see silo → s settings",
-                   f"ssh to <b>{html.escape(host)}</b>", ("ssh_hosts", host))
+        return Ask(f"host '{host}' is not in the allowed list ({', '.join(allowed)})",
+                   f"ssh to {host}\n\n  {shlex.join(['ssh', *argv])}", ("ssh_hosts", host))
     return None
 
 
@@ -1056,7 +1213,7 @@ def cmd_vet(cmd, argv, cwd, cfg, rt):
         return None
     sub = " ".join(words[:2])
     return Ask(f"'{cmd} {' '.join(words)}' is not in the allowlist ({', '.join(allow)})",
-               f"<b>{html.escape(shlex.join([cmd, *argv]))}</b>\nin {html.escape(cwd)}", ("brokered", (cmd, sub)))
+               f"run on the host:\n\n  {shlex.join([cmd, *argv])}\n\nin {cwd}", ("brokered", (cmd, sub)))
 
 
 def notify_vet(argv, cwd, roots):
@@ -1187,29 +1344,38 @@ class Broker:
         fds = []
         try:
             msg, fds, _, _ = socket.recv_fds(conn, 1 << 20, 3)
+            if not msg:                              # an alive() probe
+                return
             req = json.loads(msg)
+            pid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))[0]
             cfg = Config.load(self.run.profile.h, self.run.profile.name)
+            origin = self.origin(req)
             cmd = req.get("cmd", "ssh")
             term = {"TERM": req.get("term") or "dumb"}
             env = dict(os.environ)
+            if cmd in CLIP_CMDS:
+                env.update(gui_env())            # the desktop's clipboard, even if this broker started without one
             if cmd == "notify-email":
                 for k in ("CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID"):
                     env.pop(k, None)             # use the calling session, not the broker's parent
                 term.update({k: v for k, v in req.get("env", {}).items()
                              if k in ("CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID") and isinstance(v, str)})
-            if cmd != "ssh":
-                why = cmd_vet(cmd, req["argv"], req.get("cwd", ""), cfg, self.rt)
-                rc = 126 if why else self.spawn([shutil.which(cmd), *req["argv"]], req, fds, conn,
-                                                cwd=req["cwd"], env={**env, **term})
+            if cmd == "silo-request":
+                rc = self.request(req, fds, cfg, origin, pid)
+            elif cmd == "silo-notify":
+                rc = self.notify(req, fds, origin)
             else:
-                why = "no ssh key configured; see silo → s settings" if not cfg["ssh_keys"] else ssh_vet(req["argv"], cfg)
-                rc = 255 if why else self.ssh(req, fds, conn, cfg, term)
-            if isinstance(why, Ask) and cfg["ask"] and fds and self.ask(why):
-                why = None
-                rc = (self.spawn([shutil.which(cmd), *req["argv"]], req, fds, conn, cwd=req["cwd"],
-                                 env={**env, **term}) if cmd != "ssh" else self.ssh(req, fds, conn, cfg, term))
-            if why:
-                os.write(fds[2], f"{cmd} (sandbox): {why}\n".encode())
+                run = (lambda: self.spawn([shutil.which(cmd), *req["argv"]], req, fds, conn, cwd=req["cwd"],
+                                          env={**env, **term})) if cmd != "ssh" else \
+                    (lambda: self.ssh(req, fds, conn, cfg, term))
+                if cmd != "ssh":
+                    why = cmd_vet(cmd, req["argv"], req.get("cwd", ""), cfg, self.rt)
+                else:
+                    why = "no ssh key configured; see silo → s settings" if not cfg["ssh_keys"] else ssh_vet(req["argv"], cfg)
+                why = self.decide(why, cfg, origin) if fds else why
+                if why:
+                    os.write(fds[2], f"{cmd} (sandbox): {why}\n".encode())
+                rc = (126 if cmd != "ssh" else 255) if why else run()
             conn.sendall(json.dumps({"rc": rc}).encode())
         except BaseException as e:  # never take the broker down, and never fail silently
             print(f"broker: {e!r}", file=sys.stderr, flush=True)
@@ -1221,34 +1387,193 @@ class Broker:
                 os.close(f)
             conn.close()
 
-    asking = threading.Lock()                    # one popup at a time
+    def origin(self, req):
+        """where the calling sandbox was started (see origin_record); {} for shims older than origins."""
+        oid = req.get("origin")
+        if not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{12}", oid):   # a sandbox from before origins:
+            return {"display": {k: os.environ[k] for k in ("WAYLAND_DISPLAY", "DISPLAY") if os.environ.get(k)}}
+        return json_file(self.rt / "origins" / f"{oid}.json") or {}
 
-    def ask(self, why):
-        """popup: Deny / Once / Always; True to run the request.  Always also saves the grant."""
-        key, entry = why.grant
-        what = f"{entry}" if key == "ssh_hosts" else " ".join(entry)
-        if not shutil.which("yad"):
-            return False
+    asking = threading.Lock()                    # one question at a time
+    granted = {}                                 # origin id -> {grant}: "this session" answers, in memory
+
+    def log(self, text):
+        print(f"{time.strftime('%F %T')} {text}", file=sys.stderr, flush=True)
+
+    def decide(self, why, cfg, origin):
+        """None to go ahead, else the refusal (with how to allow it for good)."""
+        if not isinstance(why, Ask):
+            return why
+        key = json.dumps(why.grant)
+        if key in self.granted.get(origin.get("id"), set()):
+            return None
+        if not cfg["ask"]:
+            return f"{why}; to allow it: {self.hint(why.grant)}"
+        answer, via = self.ask(why, origin)
+        self.log(f"ask {why.grant} via {via or 'nothing'}: {answer}")
+        if answer == "session":
+            self.granted.setdefault(origin.get("id"), set()).add(key)
+        elif answer == "always":
+            self.save_grant(why.grant)
+        if answer != "deny":
+            return None
+        if not via:
+            return (f"{why}; silo had no way to ask you (no tuios pane, no desktop where this sandbox started)"
+                    f"; to allow it: {self.hint(why.grant)}")
+        return f"{why}; you denied it"
+
+    def hint(self, grant):
+        key, entry = grant
+        t, p = self.run.profile.h.name, shlex.quote(self.run.profile.name)
+        if key == "brokered":
+            return f"add '{' '.join(entry)}' to brokered → {entry[0]} (silo -t {t} config --profile {p} -e)"
+        return f"silo -t {t} config --profile {p} {key} --add {shlex.quote(entry)}"
+
+    def save_grant(self, grant):
+        key, entry = grant
+        name = self.run.profile.name
+
+        def apply(raw):
+            prof = raw.setdefault("profile_settings", {}).setdefault(name, {})
+            cur = prof.get(key, Config.effective(raw, self.run.profile.h, name)[key])
+            if key == "brokered":
+                cmd, sub = entry
+                prof[key] = {**cur, cmd: sorted({*cur.get(cmd, []), sub})}
+            elif key == "ssh_hosts":
+                prof[key] = cur + [entry] if cur and entry not in cur else cur   # empty already allows every host
+            elif entry not in cur:
+                prof[key] = cur + [entry]
+        Config.update(apply)
+
+    def ask(self, why, origin):
+        """(answer, channel): the tuios pane the sandbox runs in, else its desktop, else (deny, None)."""
+        what = why.grant[1] if isinstance(why.grant[1], str) else " ".join(why.grant[1])
+        q = {"title": f"silo · {self.run.profile.h.name}/{self.run.profile.name}", "text": why.prompt,
+             "why": str(why), "always": f"always allow {what}"}
         with self.asking:
-            r = subprocess.run(["yad", "--title", "silo", "--image", "dialog-question", "--on-top", "--center",
-                                "--timeout", "120", "--text",
-                                f"silo/{self.run.profile.name} wants to run:\n\n{why.prompt}",
-                                "--button", "Deny:1", "--button", "Allow once:0",
-                                "--button", f"Always allow {what}:2"], stdin=subprocess.DEVNULL,
-                               capture_output=True)
-        if r.returncode == 2:
-            name = self.run.profile.name
+            if (t := origin.get("tuios")) and shutil.which("tuios"):
+                answer = self.ask_tuios(q, t)
+                if answer:
+                    return answer, "tuios"
+            if origin.get("display") and shutil.which("yad"):
+                answer = self.ask_yad(q, origin["display"])
+                if answer:
+                    return answer, "yad"
+        return "deny", None
 
-            def grant(raw):
-                prof = raw.setdefault("profile_settings", {}).setdefault(name, {})
-                cur = prof.get(key, Config.effective(raw, self.run.profile.h, name)[key])
-                if key == "ssh_hosts":
-                    prof[key] = cur + [entry] if cur and entry not in cur else cur
-                else:
-                    cmd, sub = entry
-                    prof[key] = {**cur, cmd: sorted({*cur.get(cmd, []), sub})}
-            Config.update(grant)
-        return r.returncode in (0, 2)
+    def ask_tuios(self, q, t):
+        """a popup in the session the sandbox's pane belongs to, running `silo _prompt` (silo draws the question)."""
+        d = self.rt / "prompts"
+        d.mkdir(mode=0o700, exist_ok=True)
+        f = d / f"{os.urandom(6).hex()}.json"
+        write_json(f, q)
+        try:
+            argv = ["tuios", "popup", "--wait", "--name", "silo", "--width", "76", "--height", "18",
+                    *(["-s", t["session"]] if t.get("session") else []),
+                    "--", sys.executable, os.path.realpath(sys.argv[0]), "_prompt", str(f)]
+            r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+            answer = {v: k for k, v in PROMPT_EXIT.items()}.get(r.returncode) or (json_file(f) or {}).get("answer")
+            if answer in ANSWERS:
+                return answer
+            if r.returncode == 130:              # the popup was closed by hand
+                return "deny"
+            self.log(f"tuios popup failed ({r.returncode}): {(r.stderr or r.stdout).strip()[:300]}")
+            return None
+        except (OSError, subprocess.SubprocessError) as e:
+            self.log(f"tuios popup failed: {e!r}")
+            return None
+        finally:
+            f.unlink(missing_ok=True)
+
+    def ask_yad(self, q, display):
+        r = subprocess.run(["yad", "--title", q["title"], "--image", "dialog-question", "--on-top", "--center",
+                            "--timeout", "120", "--text", html.escape(f"{q['text']}\n\n({q['why']})"),
+                            "--button", "Deny:1", "--button", "Allow once:0", "--button", "This session:3",
+                            "--button", f"{q['always'][:1].upper()}{q['always'][1:]}:2"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           env={**{k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY")},
+                                **display})
+        if r.returncode in (0, 1, 2, 3, 70, 252):    # 70: timed out, 252: closed
+            return {0: "once", 2: "always", 3: "session"}.get(r.returncode, "deny")
+        self.log(f"yad failed ({r.returncode}): {r.stderr.strip()[:300]}")
+        return None
+
+    def request(self, req, fds, cfg, origin, pid):
+        """silo-request [--rw] PATH [REASON...]: ask for a host path; on yes mount it into the running sandbox."""
+        def say(text):
+            os.write(fds[2] if len(fds) > 2 else 2, f"silo-request: {text}\n".encode())
+        argv = list(req.get("argv", []))
+        rw = "--rw" in argv
+        argv = [a for a in argv if a != "--rw"]
+        if not argv or argv[0] in ("-h", "--help"):
+            say("usage: silo-request [--rw] PATH [REASON...]  (asks the user to show a host path in this sandbox)")
+            return 2
+        raw, reason = argv[0], " ".join(argv[1:]).strip() or "(no reason given)"
+        p = Path(os.path.realpath(Path(req.get("cwd", "/")) / Path(raw).expanduser()))
+        if not p.exists():
+            say(f"{p} does not exist on the host")
+            return 1
+        bad = forbidden_paths(cfg)
+        if p == HOME or p in HOME.parents or under(p, bad) or any(under(f, [p]) for f in bad if f.exists()):
+            say(f"{p} holds or is credentials or silo state; it is never granted at runtime")
+            return 1
+        key = "writable" if rw else "readable"
+        entry = str(p).replace(str(HOME), "~", 1)
+        mine = [Path(x).expanduser().resolve() for x in cfg["writable"] + ([] if rw else cfg["readable"])]
+        if p not in mine:
+            mode = "read-write" if rw else "read-only"
+            why = Ask(f"{mode} access to {p} is not granted",
+                      f"{mode} access to\n  {p}\n\nthe agent says: {reason[:300]}", (key, entry))
+            if denied := self.decide(why, cfg, origin):
+                say(denied)
+                return 1
+        r = subprocess.run([sys.executable, "-I", "-c", INJECT, str(pid), str(p), str(p), "rw" if rw else "ro"],
+                           capture_output=True, text=True)
+        if r.returncode:
+            self.log(f"inject {p} into {pid} failed: {r.stderr.strip()[-300:]}")
+            say(f"granted, but it could not be mounted into the running sandbox ({r.stderr.strip().splitlines()[-1:]}); "
+                "if you chose always, it appears after a restart")
+            return 1
+        os.write(fds[1], f"{p} is now available ({'read-write' if rw else 'read-only'})\n".encode())
+        return 0
+
+    def notify(self, req, fds, origin):
+        """silo-notify EVENT: the agent is waiting or done (Claude Code hooks).  The tuios pane gets an
+        agent state, a desktop gets a notification, a bare terminal nothing (it is the agent's own)."""
+        event = (req.get("argv") or ["done"])[0]
+        if event == "tuios":                     # a whole hook payload for `tuios agent-hook claude-code`
+            payload = b""
+            while select.select([fds[0]], [], [], 2)[0] and (chunk := os.read(fds[0], 1 << 16)):
+                payload += chunk
+            if (t := origin.get("tuios")) and t.get("pane") and shutil.which("tuios"):
+                env = {**os.environ, "TUIOS_PANE_ID": t["pane"], "TUIOS_PANE_TOKEN": t.get("token", ""),
+                       "TUIOS_SESSION": t.get("session", "")}
+                with contextlib.suppress(subprocess.SubprocessError, OSError):
+                    subprocess.run(["tuios", "agent-hook", "claude-code", "--integration", "3"], input=payload,
+                                   capture_output=True, start_new_session=True, env=env, timeout=5)
+            return 0
+        msg = ""
+        if select.select([fds[0]], [], [], 0.5)[0]:
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                msg = json.loads(os.read(fds[0], 1 << 16) or b"{}").get("message", "")
+        name = f"{self.run.profile.h.name}/{self.run.profile.name}"
+        text = str(msg or ("waiting for you" if event == "waiting" else "finished"))[:200]
+        if (t := origin.get("tuios")) and t.get("pane") and shutil.which("tuios"):
+            # no controlling tty + the pane's id and token: tuios takes the report for that pane
+            env = {**os.environ, "TUIOS_PANE_ID": t["pane"], "TUIOS_PANE_TOKEN": t.get("token", ""),
+                   "TUIOS_SESSION": t.get("session", "")}
+            r = subprocess.run(["tuios", "status", "blocked" if event == "waiting" else "done", "--app", "silo",
+                                "--title", name, "--msg", text], stdin=subprocess.DEVNULL, capture_output=True,
+                               start_new_session=True, env=env, timeout=10)
+            if r.stdout and t.get("tty"):            # the daemon did not take it: write it to the pane's terminal
+                with contextlib.suppress(OSError):
+                    fd = os.open(t["tty"], os.O_WRONLY | os.O_NOCTTY)
+                    os.write(fd, r.stdout)
+                    os.close(fd)
+        elif event == "waiting" and origin.get("display") and shutil.which("notify-send"):   # not every turn
+            subprocess.run(["notify-send", "-a", "silo", f"silo · {name}", text], stdin=subprocess.DEVNULL,
+                           capture_output=True, env={**os.environ, **origin["display"]})
+        return 0
 
     def ssh(self, req, fds, conn, cfg, term):
         conf = self.rt / "ssh_config"
@@ -1409,10 +1734,16 @@ class Sandbox:
         shims = {c: x for c in [*cfg["brokered"], *(CLIP_CMDS if cfg["clipboard"] else ())] if (x := shutil.which(c))}
         if cfg["ssh_keys"] and Path("/usr/bin/ssh").exists():
             shims["ssh"] = "/usr/bin/ssh"
-        if shims:
-            sock = str(Broker(self.run).ensure(cfg))
-            for c, x in shims.items():
-                ro_data(b, SHIM.format(sock=sock, cmd=c).encode(), Path(x).resolve(), "0755")
+        shims.update({c: SILO_BIN / c for c in SILO_CMDS})
+        sock = str(Broker(self.run).ensure(cfg))
+        origin = origin_record(rt)
+        for c, x in shims.items():
+            dest = x if c in SILO_CMDS else Path(x).resolve()
+            ro_data(b, SHIM.format(sock=sock, cmd=c, origin=origin).encode(), dest, "0755")
+        ro_data(b, MCP.replace("@SOCK@", repr(sock)).replace("@ORIGIN@", repr(origin)).encode(),
+                SILO_BIN / "silo-mcp", "0755")
+        b += ["--setenv", "PATH", f"{SILO_BIN}:{os.environ.get('PATH', '/usr/bin:/bin')}"]
+        b += [x for k in os.environ if k.startswith("TUIOS_") for x in ("--unsetenv", k)]   # its socket = keys to every pane
         if cfg["gpg"] and shutil.which("gpgconf"):
             b += gpg_binds(self.run.dir)
         return b
@@ -1471,7 +1802,7 @@ class ops:
         # every tool of the profile, each with its own login: a shell, and an agent calling the other agent
         extra = [(q.ensure(), q.login) for q in p.siblings()]
         sandbox = Sandbox(p.ensure(), login, extra=extra)
-        cmd = [shell, *args] if shell else [h.bin, *args]
+        cmd = [shell, *args] if shell else [h.bin, *h.silo_args(args), *args]
         return limits(sandbox.cfg) + sandbox.argv() + cmd
 
     @staticmethod
@@ -1683,6 +2014,12 @@ DETACH = b"\x1d"          # ctrl-]
 PASSIVE_INPUT = re.compile(rb"\x1b\[[?>]?[\d;]*\$?[Rcnyt]|\x1b\[\?[\d;]*u|\x1b\[O|\x1b\[<35;\d+;\d+M|\x1b[]P_^].*?(?:\x07|\x1b\\)", re.S)
 
 
+TUIOS_HOOKS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse",
+               "PostToolUseFailure", "PermissionDenied", "ElicitationResult", "Notification", "Stop",
+               "StopFailure", "SessionEnd", "SubagentStart", "SubagentStop")
+IN_TUIOS = bool(os.environ.get("TUIOS_SESSION") or os.environ.get("TUIOS_PANE_ID"))
+
+
 class Session:
     def __init__(self, id):
         self.id = str(id)
@@ -1790,6 +2127,11 @@ class Session:
                 raise ValueError(error)
             time.sleep(0.05)
         raise ValueError(f"session {s.id} did not start; see {s.dir / 'hold.log'}")
+
+    @staticmethod
+    def direct(h, profile, login, args=(), shell=None):
+        """inside tuios: run in the foreground; tuios already multiplexes, sizes and keeps panes alive."""
+        return subprocess.run(ops.argv(h, profile, login, list(args), shell), close_fds=False).returncode
 
     def hold(self):
         """the holder: run the session on a pty and relay it to whoever is attached."""
@@ -2293,9 +2635,9 @@ class Cli(RichHelp, click.Group):
 def cli(ctx, tool):
     """Open the terminal menu, or run an agent directly under a sandboxed account."""
     ctx.obj = HARNESSES[tool]
-    if ctx.invoked_subcommand not in (None, "run", "update", "check-update", "_broker", "_hold", "attach", "config", "tui"):
+    if ctx.invoked_subcommand not in (None, "run", "update", "check-update", "_broker", "_hold", "_prompt", "attach", "config", "tui", "tuios"):
         ctx.call_on_close(auto_check)
-    if ctx.invoked_subcommand not in (None, "run", "_broker", "_hold", "tui", "news", "attach"):
+    if ctx.invoked_subcommand not in (None, "run", "_broker", "_hold", "_prompt", "tui", "news", "attach", "tuios"):
         try:
             news, new = unseen(Config.read())
         except ValueError:
@@ -2317,7 +2659,7 @@ def run(h, name, args):
         login, args = args[1], args[2:]
     elif args[:1] and args[0].startswith("--login="):
         login, args = args[0].split("=", 1)[1], args[1:]
-    if sys.stdin.isatty() and sys.stdout.isatty():          # interactive: a session ctrl-] can detach
+    if sys.stdin.isatty() and sys.stdout.isatty() and not IN_TUIOS:   # interactive: a session ctrl-] can detach
         p, chosen = call(ops.pick, h, name, login)
         rc = Session.attach(call(Session.start, h, p.name, chosen.name, args))
         sys.exit(rc or 0)
@@ -2356,6 +2698,90 @@ def attach(id):
     if not Session(id).alive():
         raise click.ClickException(f"no session {id}; see silo ps")
     sys.exit(Session(id).attach() or 0)
+
+
+@cli.command("_prompt", cls=Cmd, hidden=True)
+@click.argument("path")
+def _prompt(path):
+    """the question in a tuios popup: Deny / Once / This session / Always; the answer goes back in PATH."""
+    q = json_file(Path(path))
+    if not q:
+        sys.exit(1)
+    labels = [("deny", "Deny"), ("once", "Allow once"), ("session", "This session"), ("always", q.get("always", "Always"))]
+    printable = lambda t: "".join(c if c.isprintable() or c == "\n" else "?" for c in str(t))
+
+    def ui(scr):
+        curses.curs_set(0)
+        scr.timeout(1000)
+        sel, deadline = 0, time.time() + 120
+        while True:
+            left = int(deadline - time.time())
+            if left <= 0:
+                return "deny"
+            scr.erase()
+            h, w = scr.getmaxyx()
+            lines = [(printable(q.get("title", "silo")), curses.A_BOLD), ("", 0)]
+            lines += [(l, 0) for l in printable(q.get("text", "")).splitlines()]
+            lines += [("", 0), (printable(f"({q.get('why', '')})"), curses.A_DIM)]
+            row = 0
+            for text, attr in lines:
+                for i in range(0, max(len(text), 1), max(w - 2, 1)):
+                    if row < h - 3:
+                        scr.addnstr(row, 1, text[i:i + w - 2], w - 2, attr)
+                        row += 1
+            col = 1
+            for i, (_, label) in enumerate(labels):
+                tag = f" {label} "
+                if col + len(tag) < w:
+                    scr.addstr(h - 2, col, tag, curses.A_REVERSE if i == sel else 0)
+                col += len(tag) + 2
+            scr.addnstr(h - 1, 1, f"←/→ enter · d o s a · esc denies · {left}s", w - 2, curses.A_DIM)
+            k = scr.getch()
+            if k in (curses.KEY_LEFT, ord("h"), curses.KEY_BTAB):
+                sel = (sel - 1) % len(labels)
+            elif k in (curses.KEY_RIGHT, ord("l"), 9):
+                sel = (sel + 1) % len(labels)
+            elif k in (10, 13, curses.KEY_ENTER):
+                return labels[sel][0]
+            elif k in (27, ord("q"), ord("d")):
+                return "deny"
+            elif k in (ord("o"), ord("s"), ord("a")):
+                return {"o": "once", "s": "session", "a": "always"}[chr(k)]
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        answer = curses.wrapper(ui)
+    except KeyboardInterrupt:
+        answer = "deny"
+    with contextlib.suppress(OSError):           # tuios may run sandboxed: the exit status is the answer
+        write_json(Path(path), {**q, "answer": answer})
+    sys.exit(PROMPT_EXIT[answer])
+
+
+@cli.command("tuios", cls=Cmd, context_settings=dict(ignore_unknown_options=True, allow_extra_args=True))
+@click.argument("name", required=False)
+@click.argument("args", nargs=-1, type=click.UNPROCESSED)
+@click.pass_obj
+def tuios_window(h, name, args):
+    """Open the agent of profile NAME (default: the saved one) in a new tuios window here."""
+    if not shutil.which("tuios"):
+        raise click.ClickException("tuios is not installed")
+    name = name or Config.defaults(h)[0]
+    validate_name(name)
+    win = ["tuios", "new-window", f"{h.name}:{name}", "--cwd", os.getcwd()]
+    cmd = ["--", sys.executable, os.path.realpath(sys.argv[0]), "-t", h.name, name, *args]
+    if os.environ.get("TUIOS_SESSION") or os.environ.get("TUIOS_PANE_ID"):
+        os.execvp("tuios", win + cmd)            # in a pane: the window opens beside it
+    try:                                         # outside one: new-window needs a session to put it in
+        sessions = json.loads(subprocess.run(["tuios", "ls", "--json"], capture_output=True, text=True).stdout or "[]")
+    except ValueError:
+        sessions = []
+    if sessions:
+        os.execvp("tuios", win + cmd)            # the most recently active session takes it
+    session = "silo"                             # none: make one, open the agent in it, and attach here
+    for argv in (["tuios", "new", session, "--detach", "--cwd", os.getcwd()], win + ["-s", session] + cmd):
+        if (r := subprocess.run(argv, capture_output=True, text=True)).returncode:
+            raise click.ClickException(f"{' '.join(argv[:2])} failed: {(r.stderr or r.stdout).strip()}")
+    os.execvp("tuios", ["tuios", "attach", session])
 
 
 @cli.command("_broker", cls=Cmd, hidden=True)
@@ -3918,6 +4344,8 @@ class TerminalUI:
                 return
             login = logins[index]
         def go():
+            if IN_TUIOS:
+                return Session.direct(h, name, login, ("agents",))
             session = Session.start(h, name, login, ("agents",))
             rc = session.attach()
             self._held_at = 0
@@ -3928,6 +4356,9 @@ class TerminalUI:
     def launch(self, selection):
         """Enter: resume a running session of this profile + login (+ shell), or start a new one."""
         h, shell = selection.h, selection.shell_path()
+        if IN_TUIOS:                              # tuios keeps the pane: no held session, no resume menu
+            self.terminal(lambda: Session.direct(h, selection.profile, selection.login, (), shell))
+            return
         running = self.held_sessions(h, selection.profile, selection.login, shell)
         chosen = None
         if running:
@@ -4097,6 +4528,7 @@ def open_tui(tool="claude"):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise click.ClickException("The TUI needs an interactive terminal. Use silo --help for direct commands.")
     try:
+        os.environ.setdefault("ESCDELAY", "25")     # curses otherwise waits a full second to tell esc from a key sequence
         curses.wrapper(lambda screen: TerminalUI(screen, tool).run())
     except KeyboardInterrupt:
         return

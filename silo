@@ -243,7 +243,7 @@ class Harness:
         if cred.is_file() and not cred.is_symlink():
             shutil.copy2(cred, ld / self.cred)
 
-    def silo_args(self, args):
+    def silo_args(self, args, profile_dir=None):
         return []
 
     def sandbox_args(self, profile_dir):
@@ -339,18 +339,38 @@ class Claude(Harness):
         if account := json_file(profile_dir / ".claude.json").get("oauthAccount"):
             write_json(ld / ".claude.json", {"oauthAccount": account})
 
-    def silo_args(self, args):
+    def silo_args(self, args, profile_dir=None):
         """silo's MCP tool (request_access) and hooks that tell silo when the agent waits or is done;
         not for subcommands (claude mcp ..., claude auth ...), which take other options."""
         if args and not args[0].startswith("-"):
             return []
         hooks = {e: [{"hooks": [{"type": "command", "command": f"{SILO_BIN}/silo-notify {what}"}]}]
                  for e, what in (("Notification", "waiting"), ("Stop", "done"))}
+        settings = {}
         if IN_TUIOS:                     # tuios's own claude-code integration, relayed to the host's tuios
-            hooks = {e: [{"hooks": [{"type": "command", "command": f"{SILO_BIN}/silo-notify tuios", "timeout": 5}]}]
+            hooks = {e: [{"hooks": [{"type": "command", "command": f"{SILO_BIN}/silo-notify tuios",
+                                     "timeout": TUIOS_APPROVAL_TIMEOUT if e == "PermissionRequest" else 5}]}]
                      for e in TUIOS_HOOKS}
+            settings["statusLine"] = self.tuios_statusline(profile_dir)
+        settings["hooks"] = hooks
         return ["--mcp-config", json.dumps({"mcpServers": {"silo": {"command": str(SILO_BIN / "silo-mcp")}}}),
-                "--settings", json.dumps({"hooks": hooks})]
+                "--settings", json.dumps(settings)]
+
+    @staticmethod
+    def tuios_statusline(profile_dir):
+        """the profile's own status line, with its payload also sent to the host's tuios
+        (`tuios agent-statusline`: model, context and cost for the rail).  The report runs beside
+        the user's command and prints nothing, so the status line looks as it did."""
+        own = json_file(profile_dir / "settings.json").get("statusLine") if profile_dir else None
+        own = own if isinstance(own, dict) and own.get("type") == "command" and own.get("command") else None
+        script = ('p=$(cat); printf "%s" "$p" | "$0" statusline >/dev/null 2>&1 & '
+                  + ('printf "%s" "$p" | sh -c "$1"; r=$?; wait; exit $r' if own else "wait"))
+        line = {"type": "command",
+                "command": shlex.join(["sh", "-c", script, str(SILO_BIN / "silo-notify"),
+                                       *([own["command"]] if own else [])])}
+        if own and "padding" in own:
+            line["padding"] = own["padding"]
+        return line
 
     def sandbox_args(self, profile_dir):
         """shared session registry + messaging sockets: sessions across profiles see each other."""
@@ -1541,16 +1561,22 @@ class Broker:
         """silo-notify EVENT: the agent is waiting or done (Claude Code hooks).  The tuios pane gets an
         agent state, a desktop gets a notification, a bare terminal nothing (it is the agent's own)."""
         event = (req.get("argv") or ["done"])[0]
-        if event == "tuios":                     # a whole hook payload for `tuios agent-hook claude-code`
+        if event in ("tuios", "statusline"):   # a hook / status line payload for the host's tuios
             payload = b""
             while select.select([fds[0]], [], [], 2)[0] and (chunk := os.read(fds[0], 1 << 16)):
                 payload += chunk
             if (t := origin.get("tuios")) and t.get("pane") and shutil.which("tuios"):
                 env = {**os.environ, "TUIOS_PANE_ID": t["pane"], "TUIOS_PANE_TOKEN": t.get("token", ""),
                        "TUIOS_SESSION": t.get("session", "")}
+                if t.get("socket"):
+                    env["TUIOS_SOCKET"] = t["socket"]
+                argv, wait = (["tuios", "agent-hook", "claude-code", "--integration", "3"], TUIOS_APPROVAL_TIMEOUT) \
+                    if event == "tuios" else (["tuios", "agent-statusline", "claude-code"], 5)
                 with contextlib.suppress(subprocess.SubprocessError, OSError):
-                    subprocess.run(["tuios", "agent-hook", "claude-code", "--integration", "3"], input=payload,
-                                   capture_output=True, start_new_session=True, env=env, timeout=5)
+                    r = subprocess.run(argv, input=payload, capture_output=True, start_new_session=True,
+                                       env=env, timeout=wait)
+                    if event == "tuios" and r.stdout:   # an Inbox decision (PermissionRequest): back to claude
+                        os.write(fds[1], r.stdout)
             return 0
         msg = ""
         if select.select([fds[0]], [], [], 0.5)[0]:
@@ -1802,7 +1828,7 @@ class ops:
         # every tool of the profile, each with its own login: a shell, and an agent calling the other agent
         extra = [(q.ensure(), q.login) for q in p.siblings()]
         sandbox = Sandbox(p.ensure(), login, extra=extra)
-        cmd = [shell, *args] if shell else [h.bin, *h.silo_args(args), *args]
+        cmd = [shell, *args] if shell else [h.bin, *h.silo_args(args, p.path), *args]
         return limits(sandbox.cfg) + sandbox.argv() + cmd
 
     @staticmethod
@@ -2014,6 +2040,7 @@ DETACH = b"\x1d"          # ctrl-]
 PASSIVE_INPUT = re.compile(rb"\x1b\[[?>]?[\d;]*\$?[Rcnyt]|\x1b\[\?[\d;]*u|\x1b\[O|\x1b\[<35;\d+;\d+M|\x1b[]P_^].*?(?:\x07|\x1b\\)", re.S)
 
 
+TUIOS_APPROVAL_TIMEOUT = 310   # tuios holds a PermissionRequest for an Inbox answer up to 300 s
 TUIOS_HOOKS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse",
                "PostToolUseFailure", "PermissionDenied", "ElicitationResult", "Notification", "Stop",
                "StopFailure", "SessionEnd", "SubagentStart", "SubagentStop")

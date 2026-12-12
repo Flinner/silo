@@ -382,8 +382,9 @@ gets its own copy of `~/.omp` (logs, run state, natives), with `AGENTS.md`,
 provider credentials; `--current` re-imports this machine's via `omp auth
 export`/`import`. omp encrypts them with a key in the OS keyring, which the
 sandbox cannot reach, so a silo login keeps them unencrypted (mode 0600, like
-codex's `auth.json`). `~/.omp/agent/.env` is hidden: put API keys in a login
-(`omp login` or `/login`) instead. Usage and plan columns are claude/codex only.
+codex's `auth.json`). Each run copies `~/.omp/agent/.env` into the profile and
+maps in, read-only, the files it and `models.yml` name (`apiKey: "!cat
+~/keys/x.key"`, `NODE_EXTRA_CA_CERTS`), so self-hosted models work. Usage and plan columns are claude/codex only.
 
 **Notifications.** Claude's `Notification` and `Stop` hooks call
 `silo-notify`: in tuios the pane's agent state turns *blocked* or *done* (and

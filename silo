@@ -580,7 +580,21 @@ class Omp(Harness):
             if src.exists() and not link.is_symlink():
                 link.symlink_to(os.path.realpath(src))
         self.root.mkdir(exist_ok=True)
-        return ["--bind", own, self.root]
+        return ["--bind", own, self.root, *self.model_files(profile_dir)]
+
+    def model_files(self, profile_dir):
+        """what the profile's models need from outside it: this machine's agent .env (e.g. a CA bundle
+        for a self-hosted endpoint), copied in, and, read-only, the files that .env and models.yml name
+        (`apiKey: "!cat ~/keys/x.key"`, NODE_EXTRA_CA_CERTS=/path/ca.crt)."""
+        env, text = self.home / ".env", ""
+        if env.is_file() and not (profile_dir / ".env").is_symlink():
+            shutil.copy2(env, profile_dir / ".env")
+        for f in (profile_dir / ".env", profile_dir / "models.yml", profile_dir / "config.yml"):
+            text += f.read_text(errors="replace") + "\n" if f.is_file() else ""
+        files = {Path(os.path.expanduser(m)) for m in re.findall(r"""(?:^|[\s=!'"])((?:~|/)[^\s'"]+)""", text, re.M)}
+        bad = [Path(p) for p in self.secrets] + [HOME / ".ssh", ROOT]
+        return [a for f in sorted(files) if f.is_file() and HOME in f.parents and not under(f, bad)
+                for a in ("--ro-bind", f, f)]
 
     def env_login(self, env):
         p = Path(env.get(self.config_env, "")) / self.cred

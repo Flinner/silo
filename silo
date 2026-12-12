@@ -530,8 +530,85 @@ class Codex(Harness):
                          "paid until") if plan else None
 
 
-HARNESSES = {h.name: h for h in (Claude(), Codex())}
-ALIASES = {"silo": "claude", "silo-codex": "codex"}  # argv[0] -> default tool
+class Omp(Harness):
+    """oh-my-pi (omp.sh).  The profile is omp's agent dir; logins live in its agent.db (SQLite), which a
+    login keeps unencrypted: omp's master key sits in the OS keyring, out of the sandbox's reach."""
+    name = bin = "omp"
+    config_env = "PI_CODING_AGENT_DIR"
+    root = HOME / ".omp"
+    home = root / "agent"
+    copy = ("config.yml", "models.yml")
+    cred = "agent.db"
+    secrets = (home / "agent.db", home / "agent.db-wal", home / "agent.db-shm", home / ".env",
+               home / "secret-placeholder.key")
+    history = ("sessions", "history.db")
+    login_cmd = ("login",)
+    shared = ("AGENTS.md", "CLAUDE.md", "skills")   # in ~/.omp, beside the agent dir
+
+    def copy_entry(self, entry, target, source, dest):
+        if entry.suffix != ".db":
+            return super().copy_entry(entry, target, source, dest)
+        with contextlib.closing(sqlite3.connect(entry.resolve().as_uri() + "?mode=ro", uri=True)) as original:
+            with contextlib.closing(sqlite3.connect(target)) as copied:
+                original.backup(copied)
+        target.chmod(0o600)
+
+    def import_login(self, ld):
+        """this machine's omp credentials, re-imported (unencrypted) into the login's own agent.db."""
+        exported = subprocess.run([self.bin, "auth", "export"], capture_output=True)
+        if exported.returncode or not json.loads(exported.stdout or b"{}"):
+            raise ValueError("omp is not logged in on this machine")
+        ld.mkdir(parents=True, exist_ok=True, mode=0o700)
+        env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+        with tempfile.TemporaryDirectory(dir=ld) as stage:   # headless: omp leaves new credentials unencrypted
+            r = subprocess.run([self.bin, "auth", "import", "-"], input=exported.stdout, capture_output=True,
+                               env={**env, self.config_env: stage})
+            if r.returncode or not (Path(stage) / self.cred).is_file():
+                raise ValueError(f"omp auth import failed: {r.stderr.decode(errors='replace').strip()}")
+            with contextlib.closing(sqlite3.connect(Path(stage) / self.cred)) as db:
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            shutil.move(Path(stage) / self.cred, ld / self.cred)
+        (ld / self.cred).chmod(0o600)
+
+    def sandbox_args(self, profile_dir):
+        """omp also writes ~/.omp (logs, run state, natives, stats): the profile's own copy of it,
+        with the shared AGENTS.md, CLAUDE.md and skills linked in."""
+        own = profile_dir / ".omp-root"
+        own.mkdir(exist_ok=True)
+        for f in self.shared:
+            link, src = own / f, self.root / f
+            if src.exists() and not link.is_symlink():
+                link.symlink_to(os.path.realpath(src))
+        self.root.mkdir(exist_ok=True)
+        return ["--bind", own, self.root]
+
+    def env_login(self, env):
+        p = Path(env.get(self.config_env, "")) / self.cred
+        return p.resolve().parent.name if p.is_symlink() else None
+
+    def account(self, ld):
+        try:
+            with contextlib.closing(sqlite3.connect((ld / self.cred).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                names = sorted({r[0] for r in db.execute(
+                    "SELECT provider FROM auth_credentials WHERE disabled_cause IS NULL")})
+        except sqlite3.Error:
+            return None
+        return ", ".join(names) or None
+
+    def native_account(self):
+        r = subprocess.run([self.bin, "auth", "export"], capture_output=True)
+        try:
+            data = json.loads(r.stdout)
+        except ValueError:
+            return None
+        creds = data.get("credentials", data) if isinstance(data, dict) else data
+        names = sorted({c.get("provider") for c in creds if isinstance(c, dict) and c.get("provider")}) \
+            if isinstance(creds, list) else sorted(creds)
+        return ", ".join(names) or None
+
+
+HARNESSES = {h.name: h for h in (Claude(), Codex(), Omp())}
+ALIASES = {"silo": "claude", "silo-codex": "codex", "silo-omp": "omp"}  # argv[0] -> default tool
 
 
 # ---- config: schema, defaults, validation, reading and saving ----------------------------
@@ -2610,8 +2687,8 @@ def call(fn, *args, **kwargs):
 
 
 def default_tool():
-    if Path(sys.argv[0]).name == "silo-codex":
-        return "codex"
+    if (tool := ALIASES.get(Path(sys.argv[0]).name, "claude")) != "claude":
+        return tool
     return call(Config.effective, call(Config.read))["default_tool"]
 
 
@@ -2645,7 +2722,7 @@ class RichHelp:
     def format_help(self, ctx, formatter):
         out.print(f"[bold cyan]{ctx.command_path}[/] [dim]{' '.join(self.collect_usage_pieces(ctx))}[/]")
         if isinstance(self, Cli):
-            out.print("silo [claude|codex] [--profile NAME] [--login NAME] [TOOL ARGS]...", markup=False)
+            out.print(f"silo [{'|'.join(HARNESSES)}] [--profile NAME] [--login NAME] [TOOL ARGS]...", markup=False)
         if self.help:
             out.print(f"\n{self.help}\n")
         if isinstance(self, click.Group):

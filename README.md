@@ -77,6 +77,7 @@ with no root, no containers and no system service:
 curl -fLo ~/.local/bin/silo https://raw.githubusercontent.com/flinner/silo/main/silo
 chmod +x ~/.local/bin/silo
 ln -s silo ~/.local/bin/silo-codex      # optional: codex by default
+ln -s silo ~/.local/bin/silo-omp        # optional: omp (oh-my-pi) by default
 ```
 
 Or keep a git checkout and update with `git pull`:
@@ -191,7 +192,7 @@ apply to agent launches and are not written into the configuration file.
 
 ## Commands
 
-Run `silo [claude|codex] [--profile NAME] [--login NAME] [TOOL ARGS...]`.
+Run `silo [claude|codex|omp] [--profile NAME] [--login NAME] [TOOL ARGS...]`.
 Both `--profile=NAME` and `--login=NAME` also work.
 The tool defaults to Claude. The profile defaults to the login name, or `main`
 when neither flag is given. The login defaults to the profile's saved account
@@ -226,11 +227,11 @@ Management commands also accept a tool prefix, such as `silo codex ls` or
 | `login use PROFILE LOGIN` | Make `LOGIN` the default login of `PROFILE` |
 | `status [-a]` | Usage limits of every login: 5-hour, weekly and per-model windows, how much is used and when each resets |
 | `login rm NAME [-y]` | Delete a login (refused while a profile defaults to it) |
-| `claude\|codex [--profile NAME] [--login NAME] [ARGS...]` | Run an agent; omitted login uses the profile default |
+| `claude\|codex\|omp [--profile NAME] [--login NAME] [ARGS...]` | Run an agent; omitted login uses the profile default |
 | `NAME [--login L] [ARGS...]` | Run the tool as profile `NAME` (with login `L` for this run); every other flag passes through (`silo work -c`, `silo work --bg '...'`) |
 | `NAME --shell` | A shell inside `NAME`'s sandbox, to see exactly what the agent sees |
 | `check-update` / `update` | Check for / install a newer silo |
-| `-t, --tool claude\|codex` | Choose the tool (default: claude; `silo-codex` defaults to codex) |
+| `-t, --tool claude\|codex\|omp` | Choose the tool (default: claude; `silo-codex` and `silo-omp` default to theirs) |
 
 ## Configuration
 
@@ -374,6 +375,15 @@ session*, or *Always* (adds the app to `gui_apps`). Shells, terminals,
 interpreters, `sudo`-likes and launchers are never opened; file arguments must
 be paths the sandbox can already see; URLs must be `http(s)` or `mailto`.
 The sandbox itself never gets the display socket.
+
+**omp (oh-my-pi).** A profile is omp's agent dir (`PI_CODING_AGENT_DIR`) and
+gets its own copy of `~/.omp` (logs, run state, natives), with `AGENTS.md`,
+`CLAUDE.md` and `skills` linked in. A login is an `agent.db` holding the
+provider credentials; `--current` re-imports this machine's via `omp auth
+export`/`import`. omp encrypts them with a key in the OS keyring, which the
+sandbox cannot reach, so a silo login keeps them unencrypted (mode 0600, like
+codex's `auth.json`). `~/.omp/agent/.env` is hidden: put API keys in a login
+(`omp login` or `/login`) instead. Usage and plan columns are claude/codex only.
 
 **Notifications.** Claude's `Notification` and `Stop` hooks call
 `silo-notify`: in tuios the pane's agent state turns *blocked* or *done* (and

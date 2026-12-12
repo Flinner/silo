@@ -564,6 +564,7 @@ SETTINGS = {
     "ask": Setting(True, "Ask (tuios popup, else yad) before refusing an SSH host, command or path not on the allowlist"),
     "clipboard": Setting(True, "Let the agent read images from the host clipboard (pasting screenshots; never text)"),
     "writable": Setting([], "Additional paths the agent may change"),
+    "gui_apps": Setting([], "Desktop apps the agent may open on your screen without asking (silo-open, xdg-open)"),
     "check_updates": Setting("ask", "ask: show an update hint; always: install; never: stay offline",
                              ("ask", "always", "never"), "global"),
     "nice": Setting(10, "CPU priority: 0 is normal, 19 is lowest"),
@@ -1014,7 +1015,12 @@ class Ask(str):
 ANSWERS = ("deny", "once", "session", "always")
 PROMPT_EXIT = {a: 10 + i for i, a in enumerate(ANSWERS)}    # how `silo _prompt` reports the answer
 SILO_BIN = RUNTIME / "silo-bin"          # inside the sandbox (RUNTIME is a tmpfs there): silo's own commands
-SILO_CMDS = ("silo-request", "silo-notify")
+SILO_CMDS = ("silo-request", "silo-notify", "silo-open", "xdg-open")
+# never opened from the sandbox, even when asked: on the host they would be a way out of it
+GUI_NEVER = {"sh", "bash", "zsh", "fish", "dash", "ksh", "env", "sudo", "doas", "pkexec", "su", "python", "python3",
+             "perl", "ruby", "node", "systemd-run", "flatpak-spawn", "xterm", "kitty", "alacritty", "foot",
+             "wezterm", "konsole", "gnome-terminal", "xfce4-terminal", "tilix", "terminator", "urxvt", "st",
+             "ghostty", "tuios", "silo", "ssh", "gpg", "dbus-send", "gdbus", "busctl", "systemctl", "nohup", "setsid"}
 
 
 def origin_record(rt):
@@ -1384,6 +1390,8 @@ class Broker:
                 rc = self.request(req, fds, cfg, origin, pid)
             elif cmd == "silo-notify":
                 rc = self.notify(req, fds, origin)
+            elif cmd in ("silo-open", "xdg-open"):
+                rc = self.open_app(req, fds, cfg, origin)
             else:
                 run = (lambda: self.spawn([shutil.which(cmd), *req["argv"]], req, fds, conn, cwd=req["cwd"],
                                           env={**env, **term})) if cmd != "ssh" else \
@@ -1555,6 +1563,69 @@ class Broker:
                 "if you chose always, it appears after a restart")
             return 1
         os.write(fds[1], f"{p} is now available ({'read-write' if rw else 'read-only'})\n".encode())
+        return 0
+
+    def open_app(self, req, fds, cfg, origin):
+        """silo-open APP [ARGS...] / xdg-open FILE|URL: start a desktop app on the host, on the display the
+        sandbox was started from, after asking (once / this session / always; always lands in gui_apps).
+        The app runs outside the sandbox, so shells, terminals and interpreters are never opened, and
+        file arguments must be paths the sandbox can already see."""
+        def say(text):
+            os.write(fds[2] if len(fds) > 2 else 2, f"{req['cmd']}: {text}\n".encode())
+        argv = list(req.get("argv", []))
+        if req["cmd"] == "xdg-open":
+            argv = ["xdg-open", *argv]
+        if not argv or argv[0] in ("-h", "--help") or (argv[0] == "xdg-open" and len(argv) != 2):
+            say("usage: silo-open APP [ARGS...] | xdg-open FILE|URL  (asks the user, then opens it on their desktop)")
+            return 2
+        app = argv[0]
+        exe = shutil.which(app) if "/" not in app else None
+        if not exe:
+            say(f"{app}: not an installed command on the host (give a command name from PATH)")
+            return 127
+        name = Path(exe).name
+        if name in GUI_NEVER or Path(os.path.realpath(exe)).name in GUI_NEVER or re.match(r"python|perl|ruby|lua", name):
+            say(f"{name} would run outside the sandbox with your full rights; it is never opened from here")
+            return 126
+        display = dict(origin.get("display") or {}) or gui_env()
+        if not display:
+            say("no desktop where this sandbox started (no WAYLAND_DISPLAY/DISPLAY)")
+            return 1
+        cwd = req.get("cwd", "/")
+        seen = [Path(r) for r in json_file(self.run.rt / "roots.json") or []] + \
+            [Path(x).expanduser().resolve() for x in cfg["readable"]]
+        bad = forbidden_paths(cfg)
+        for a in argv[1:]:
+            raw = a[7:] if a.startswith("file://") else a
+            if re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", raw) and not raw.startswith("/"):
+                if not re.match(r"(https?|mailto):", raw, re.I):
+                    say(f"{a}: only files, http(s) and mailto links can be opened")
+                    return 1
+                continue
+            if raw.startswith("-"):
+                continue
+            p = Path(os.path.realpath(Path(cwd) / Path(raw).expanduser()))
+            if (raw.startswith(("/", "~", ".")) or p.exists()) and (not under(p, seen) or under(p, bad)):
+                say(f"{p} is not a path this sandbox can see; request it first (silo-request)")
+                return 1
+        if name not in cfg["gui_apps"]:
+            why = Ask(f"opening {name} on your desktop is not allowed",
+                      f"open on your desktop (outside the sandbox):\n\n  {shlex.join([name, *argv[1:]])}\n\nin {cwd}",
+                      ("gui_apps", name))
+            if denied := self.decide(why, cfg, origin):
+                say(denied)
+                return 1
+        env = {**{k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY")}, **display}
+        try:
+            app_p = subprocess.Popen([exe, *argv[1:]], cwd=cwd if Path(cwd).is_dir() else HOME, env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)   # outlives the request: it is the user's window now
+            threading.Thread(target=app_p.wait, daemon=True).start()   # reap it when it closes
+        except OSError as e:
+            say(f"could not start {name}: {e}")
+            return 1
+        self.log(f"opened {shlex.join([name, *argv[1:]])}")
+        os.write(fds[1], f"opened {name} on the desktop\n".encode())
         return 0
 
     def notify(self, req, fds, origin):
@@ -3925,7 +3996,7 @@ class TerminalUI:
         return None if text is None else Config.parse(key, [text])
 
     GROUPS = (("Files", ("writable", "readable", "overlays", "hidden", "path_dirs", "git_config")),
-              ("Brokered access", ("ssh_keys", "ssh_config", "ssh_hosts", "gpg", "brokered")),
+              ("Brokered access", ("ssh_keys", "ssh_config", "ssh_hosts", "gpg", "brokered", "gui_apps")),
               ("Resources", ("nice", "ionice", "memory_max", "swap_max")),
               ("silo", ("check_updates", "default_tool", "default_profiles", "default_logins", "logins", "onboarding_complete")))
 

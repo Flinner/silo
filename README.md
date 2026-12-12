@@ -366,6 +366,15 @@ the same place, read-only unless `--rw` (Linux ≥ 5.2; the agent cannot unmount
 it). `~/.ssh`, logins, `hidden` paths, silo's own state, and anything
 containing them are never granted.
 
+**Desktop apps.** Inside the sandbox, `xdg-open FILE|URL` and
+`silo-open APP [ARGS...]` start an app on your desktop (Wayland or X11): the
+one the sandbox was started from, else the first one found. The app runs on
+the host, outside the sandbox, so silo asks first: *Allow once*, *This
+session*, or *Always* (adds the app to `gui_apps`). Shells, terminals,
+interpreters, `sudo`-likes and launchers are never opened; file arguments must
+be paths the sandbox can already see; URLs must be `http(s)` or `mailto`.
+The sandbox itself never gets the display socket.
+
 **Notifications.** Claude's `Notification` and `Stop` hooks call
 `silo-notify`: in tuios the pane's agent state turns *blocked* or *done* (and
 rings the bell); on a desktop, a notification when the agent waits for you.
